@@ -39,6 +39,8 @@ def should_reforecast(
     question: Mapping[str, Any],
     prev_forecast: Mapping[str, Any] | None,
     now_utc: datetime | None = None,
+    *,
+    last_checked_at: float | None = None,
 ) -> tuple[bool, str]:
     """Decide whether a question is due for an initial or scheduled re-forecast."""
     now = now_utc or datetime.now(timezone.utc)
@@ -62,7 +64,14 @@ def should_reforecast(
             return False, "already forecasted"
         return True, "initial"
 
-    age_h = (now.timestamp() - last_ts) / 3600.0
+    effective_ts = last_ts
+    if last_checked_at is not None:
+        try:
+            effective_ts = max(effective_ts, float(last_checked_at))
+        except (TypeError, ValueError):
+            pass
+
+    age_h = (now.timestamp() - effective_ts) / 3600.0
     close_dt = _parse_iso_utc(question.get("close_time"))
     rem_h = (close_dt.timestamp() - now.timestamp()) / 3600.0 if close_dt is not None else None
     if rem_h is not None and rem_h <= 0:
@@ -233,7 +242,8 @@ class Bot:
             prev = storage.latest_forecast(spec["question_id"])
             if prev is None and known:
                 prev = {"created_at": max(known)}
-            due, reason = should_reforecast(spec, prev)
+            checked_at = None if dry_run else storage.last_reforecast_check_at(spec["question_id"])
+            due, reason = should_reforecast(spec, prev, last_checked_at=checked_at)
             if due:
                 return None
             return reason
@@ -271,6 +281,7 @@ class Bot:
         *,
         prev_forecast: Mapping[str, Any] | None = None,
         check_shift: bool = False,
+        reforecast_reason: str | None = None,
     ) -> dict:
         outcome: dict[str, Any] = {
             "post_id": spec["post_id"],
@@ -300,18 +311,35 @@ class Bot:
                 for m in result.members
                 if m.error
             ]
-            comment = self.config.redact(format_comment(result, research))
-            outcome["forecast"] = result.payload
-            outcome["summary"] = describe_forecast(result.payload, spec)
-            outcome["comment"] = comment
-
-            if check_shift and isinstance(prev_forecast, Mapping) and prev_forecast.get("forecast") is not None:
-                shift = forecast_shift(prev_forecast["forecast"], result.payload)
-                outcome["shift"] = round(shift, 4)
-                if shift < self.config.reforecast_min_shift:
+            shift_val: float | None = None
+            previous_summary: str | None = None
+            if isinstance(prev_forecast, Mapping) and prev_forecast.get("forecast") is not None:
+                shift_val = forecast_shift(prev_forecast["forecast"], result.payload)
+                outcome["shift"] = round(shift_val, 4)
+                previous_summary = describe_forecast(prev_forecast["forecast"], spec)
+                if check_shift and shift_val < self.config.reforecast_min_shift:
+                    if not dry_run:
+                        storage.record_reforecast_check(
+                            spec["question_id"],
+                            shift=shift_val,
+                            reason=reforecast_reason or "below_threshold",
+                        )
                     outcome["skipped_reforecast"] = True
                     outcome["skip_reason"] = "reforecast shift below threshold"
                     return outcome
+
+            comment = self.config.redact(
+                format_comment(
+                    result,
+                    research,
+                    previous_summary=previous_summary,
+                    reforecast_reason=reforecast_reason,
+                    shift=shift_val,
+                )
+            )
+            outcome["forecast"] = result.payload
+            outcome["summary"] = describe_forecast(result.payload, spec)
+            outcome["comment"] = comment
 
             # Saved before submitting, so a crash cannot lose the audit trail or comment.
             forecast_id = storage.add_forecast(
@@ -448,6 +476,10 @@ class Bot:
             outcomes = []
             for spec in queue[:max_questions]:
                 prev = storage.latest_forecast(spec["question_id"]) if not dry_run else None
+                due_reason = None
+                if prev is not None and self.config.reforecast_enabled:
+                    checked_at = storage.last_reforecast_check_at(spec["question_id"])
+                    _, due_reason = should_reforecast(spec, prev, last_checked_at=checked_at)
                 check_shift = bool(
                     not dry_run and self.config.reforecast_enabled and recheck_hours <= 0 and prev is not None
                 )
@@ -460,6 +492,7 @@ class Bot:
                     dry_run,
                     prev_forecast=prev,
                     check_shift=check_shift,
+                    reforecast_reason=due_reason if prev is not None else None,
                 )
                 if outcome.get("skipped_reforecast"):
                     skipped.append({
@@ -468,6 +501,12 @@ class Bot:
                         "shift": outcome.get("shift"),
                     })
                 else:
+                    if not dry_run and outcome.get("submitted"):
+                        storage.record_reforecast_check(
+                            spec["question_id"],
+                            shift=float(outcome.get("shift") or 0.0),
+                            reason=due_reason or "submitted",
+                        )
                     outcomes.append(outcome)
             return {
                 "scanned": len(specs),

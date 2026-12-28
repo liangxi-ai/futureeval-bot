@@ -154,13 +154,21 @@ class ReforecastUpgradeTests(unittest.TestCase):
             self.assertEqual(http.sent("/questions/forecast/"), [])
             self.assertEqual(http.sent("/comments/create/"), [])
 
-            # Large shift: 0.30 -> 0.55 (shift 0.25 >= 0.05) => submitted + comment posted
+            # Advance cooldown past closing_48h 12h window -> large shift 0.30 -> 0.55 submits + comment posted
+            with Storage(db) as storage:
+                storage.record_reforecast_check(
+                    spec["question_id"],
+                    checked_at=(now - timedelta(hours=13)).timestamp(),
+                    shift=0.02,
+                    reason="closing_48h",
+                )
             http.llm_reply = fenced({
                 "base_rate": "55%", "key_evidence": ["y"], "edge_cases": "utc", "probability": 0.55
             })
             big_rep = bot.tick(["minibench"], confirm=True)
             self.assertEqual(len(big_rep["outcomes"]), 1)
             self.assertTrue(big_rep["outcomes"][0]["submitted"])
+            self.assertIn("### Update Summary", big_rep["outcomes"][0]["comment"])
             self.assertEqual(len(http.sent("/questions/forecast/")), 1)
             self.assertEqual(len(http.sent("/comments/create/")), 1)
 

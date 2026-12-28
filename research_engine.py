@@ -254,6 +254,14 @@ class ResearchEngine:
         return Research(brief, queries, cited, ([plan_error] if plan_error else []) + errors)
 
 
+_ODDS_RX = re.compile(r"\b\d{1,3}(?:\.\d+)?%|\b\d{1,2}¢")
+
+
+def _extract_odds_hint(text: str) -> str:
+    hits = list(dict.fromkeys(_ODDS_RX.findall(text or "")))[:3]
+    return f" [observed figures: {', '.join(hits)}]" if hits else ""
+
+
 def render_brief(
     results: Sequence[SearchResult], now: datetime, max_chars: int = MAX_BRIEF_CHARS
 ) -> tuple[str, list[SearchResult]]:
@@ -262,13 +270,26 @@ def render_brief(
     if not results:
         return brief + "\nNo search evidence is available. Rely on base rates.\n", []
     cited: list[SearchResult] = []
+    market_notes: list[str] = []
     for result in results:
+        idx = len(cited) + 1
         entry = (
-            f"\n[{len(cited) + 1}] {result.title}\n"
+            f"\n[{idx}] {result.title}\n"
             f"Date: {result.published or 'unknown'} | Angle: {result.angle} | {result.url}\n"
             f"{result.snippet}\n"
         )
         if len(brief) + len(entry) <= max_chars:
             brief += entry
             cited.append(result)
+            if result.angle == "prediction_markets":
+                hint = _extract_odds_hint(f"{result.title} {result.snippet}")
+                market_notes.append(f"- [{idx}] {result.title}{hint} ({result.url})")
+    if market_notes:
+        section = (
+            "\n## External Prediction Market Priors (Polymarket / Manifold)\n"
+            + "\n".join(market_notes[:5])
+            + "\n"
+        )
+        if len(brief) + len(section) <= max_chars:
+            brief += section
     return brief, cited

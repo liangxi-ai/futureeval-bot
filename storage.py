@@ -60,6 +60,12 @@ CREATE TABLE IF NOT EXISTS forecasts (
     error TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS forecasts_by_question ON forecasts(question_id, created_at);
+CREATE TABLE IF NOT EXISTS reforecast_checks (
+    question_id INTEGER PRIMARY KEY,
+    checked_at REAL NOT NULL,
+    last_shift REAL NOT NULL DEFAULT 0.0,
+    reason TEXT NOT NULL DEFAULT ''
+);
 """
 
 
@@ -244,6 +250,32 @@ class Storage:
             "submitted": bool(row["submitted"]),
             "comment_posted": bool(row["comment_posted"]),
         }
+
+    def record_reforecast_check(
+        self,
+        question_id: int,
+        checked_at: float | None = None,
+        shift: float = 0.0,
+        reason: str = "",
+    ) -> None:
+        """Persist the latest reforecast check timestamp to prevent repeated 30-min re-burns."""
+        ts = time.time() if checked_at is None else float(checked_at)
+        self._db.execute(
+            """INSERT INTO reforecast_checks (question_id, checked_at, last_shift, reason)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(question_id) DO UPDATE SET
+                checked_at = excluded.checked_at,
+                last_shift = excluded.last_shift,
+                reason = excluded.reason""",
+            (question_id, ts, float(shift), str(reason or "")),
+        )
+
+    def last_reforecast_check_at(self, question_id: int) -> float | None:
+        row = self._db.execute(
+            "SELECT checked_at FROM reforecast_checks WHERE question_id = ?",
+            (question_id,),
+        ).fetchone()
+        return float(row["checked_at"]) if row else None
 
     def recent_failures(self, question_id: int, dry_run: bool, hours: float = 24) -> int:
         return self._db.execute(
